@@ -5,7 +5,7 @@ import { hideTip } from "./tooltip.js";
  * Pestañas con ciclo de vida: cada vista puede declarar enter() y leave()
  * para arrancar o liberar recursos (animaciones, WebGL) solo mientras está visible.
  */
-export function createRouter({ tabs, views, initial }) {
+export function createRouter({ tabs, views, initial, aliases = {} }) {
   const nav = $("#tabs");
   const pill = $(".tab-pill", nav);
   let current = null;
@@ -32,8 +32,9 @@ export function createRouter({ tabs, views, initial }) {
   addEventListener("resize", movePill);
   document.fonts?.ready.then(movePill);
 
-  function go(id, { scroll = true } = {}) {
-    if (!views[id] || id === current) return;
+  function go(id, { scroll = true, sub = null } = {}) {
+    if (!views[id]) return;
+    if (id === current) return sub && views[id].route?.(sub);
     hideTip();
     if (current) views[current].leave?.();
     const prev = current;
@@ -48,20 +49,33 @@ export function createRouter({ tabs, views, initial }) {
     history.replaceState(null, "", `#${id}`);
     try { localStorage.setItem("fif-tab", id); } catch { /* sin almacenamiento */ }
     if (scroll && prev) scrollTo({ top: 0, behavior: "smooth" });
-    views[id].enter?.();
+    views[id].enter?.(sub);
   }
 
+  // 'llama3d' con alias 'simulador/3d' -> pestaña 'simulador' y sub-ruta '3d'
+  const resolve = (id, sub) => {
+    if (!aliases[id]) return { id, sub };
+    const [to, ...pre] = aliases[id].split("/");
+    return { id: to, sub: [...pre, sub].filter(Boolean).join("/") || null };
+  };
+
+  // '#datos/ensayos/PSI-69%3A20CAL08' -> pestaña 'datos' y sub-ruta 'ensayos/PSI-69:20CAL08'
+  const parse = () => {
+    const [id, ...rest] = location.hash.slice(1).split("/");
+    return resolve(id, rest.length ? decodeURIComponent(rest.join("/")) : null);
+  };
+
   addEventListener("hashchange", () => {
-    const id = location.hash.slice(1);
-    if (views[id]) go(id);
+    const { id, sub } = parse();
+    if (views[id]) go(id, { sub });
   });
 
-  let start = initial;
-  try { start = localStorage.getItem("fif-tab") || start; } catch { /* sin almacenamiento */ }
-  const hash = location.hash.slice(1);
-  if (views[hash]) start = hash;
-  if (!views[start]) start = initial;
-  go(start, { scroll: false });
+  let start = { id: initial, sub: null };
+  try { start = resolve(localStorage.getItem("fif-tab") || initial, null); } catch { /* sin almacenamiento */ }
+  const hash = parse();
+  if (views[hash.id]) start = hash;
+  if (!views[start.id]) start = { id: initial, sub: null };
+  go(start.id, { scroll: false, sub: start.sub });
 
-  return { go };
+  return { go: (id, sub) => go(id, { sub }) };
 }

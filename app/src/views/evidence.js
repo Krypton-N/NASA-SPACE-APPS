@@ -13,6 +13,7 @@ export function mountEvidence(root, data) {
     ...data.inventory.map((r) => ({
       src: "PSI", t: `${r.acr ? `${r.acr} — ` : ""}${r.title}`, y: (r.end || "").slice(-4), topic: r.area, kind: "DATOS",
       url: r.doi ? `https://doi.org/${r.doi}` : "https://psi.nasa.gov/physci/repo/",
+      hardware_rack: r.hardware_rack, hardware_apparatus: r.hardware_apparatus, hardware_sensors: r.hardware_sensors,
     })),
     ...data.library,
   ];
@@ -22,23 +23,23 @@ export function mountEvidence(root, data) {
     <div class="section-head">
       <div class="eyebrow">Corpus para extracción y RAG</div>
       <h2>Biblioteca de evidencia</h2>
-      <p class="lede">Todos los documentos descargados, buscables por título y tema. En la versión final, cada dato extraído por IA apuntará a su documento y a la cita textual de donde salió.</p>
+      <p class="lede">Todos los documentos descargados con su hardware experimental catalogado, buscables por título, tema o plataforma (CIR, MDCA, MSG, Cygnus, WSTF). Los 277 reportes de NTRS son los que consulta el asistente para responder.</p>
     </div>
-    <input class="search" id="q" type="search" placeholder="Buscar: cool flame, Saffire, smoke, flame spread, PMMA…" aria-label="Buscar en la biblioteca">
+    <input class="search" id="q" type="search" placeholder="Buscar: cool flame, Saffire, CIR, MDCA, MSG, PMMA…" aria-label="Buscar en la biblioteca">
     <div class="stage-bar"><div class="chips" id="f-src"></div><span class="dim small" id="lib-count"></span></div>
     <div class="panel" style="padding:0"><div class="lib" id="lib"></div></div>`;
 
   const input = root.querySelector("#q");
   const draw = () => {
     const words = input.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const res = lib.filter((r) => on.has(r.src) && words.every((w) => `${r.t} ${r.topic}`.toLowerCase().includes(w)));
+    const res = lib.filter((r) => on.has(r.src) && words.every((w) => `${r.t} ${r.topic} ${r.hardware_rack || ""} ${r.hardware_apparatus || ""}`.toLowerCase().includes(w)));
     root.querySelector("#lib-count").textContent = `${res.length} de ${lib.length} documentos`;
     root.querySelector("#lib").innerHTML =
       res.slice(0, LIMIT).map((r) => `
         <div class="lib-item">
           <span class="badge ${r.src === "PSI" ? "psi" : ""}">${esc(r.src)}</span>
           <div><a class="t" href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.t)}</a>
-            <div class="meta">${esc(KIND[r.kind] || String(r.kind || "").toLowerCase())} · ${esc(String(r.topic).replace(/_/g, " "))}</div></div>
+            <div class="meta">${esc(KIND[r.kind] || String(r.kind || "").toLowerCase())} · ${esc(String(r.topic).replace(/_/g, " "))}${r.hardware_rack ? ` · <span style="color:#38bdf8;font-weight:600">🛠️ ${esc(r.hardware_rack)}</span>` : ""}${r.hardware_apparatus ? ` (${esc(r.hardware_apparatus)})` : ""}</div></div>
           <span class="meta">${esc(r.y)}</span>
         </div>`).join("") +
       (res.length > LIMIT ? `<div class="lib-item"><span></span><span class="dim">Mostrando ${LIMIT}. Afina la búsqueda para ver el resto.</span><span></span></div>` : "") +

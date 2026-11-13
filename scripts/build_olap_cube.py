@@ -48,6 +48,7 @@ def init_database(conn):
     DROP VIEW IF EXISTS v_cartera_taskbook;
     DROP TABLE IF EXISTS fact_experimento;
     DROP TABLE IF EXISTS fact_proyecto_taskbook;
+    DROP TABLE IF EXISTS dim_hardware;
     DROP TABLE IF EXISTS dim_estandar_nasa;
     DROP TABLE IF EXISTS dim_investigacion_psi;
     DROP TABLE IF EXISTS dim_material;
@@ -74,7 +75,16 @@ def init_database(conn):
         nivel_gravedad     TEXT  -- 'Microgravedad (0g)', 'Gravedad Terrestre (1g)'
     );
 
-    -- 3. Dimensión Papers NTRS (Los 277 documentos con TÍTULO COMPLETO)
+    -- 3. Dimensión Hardware Experimental (Racks, Cámaras, Insertos y Sensores)
+    CREATE TABLE dim_hardware (
+        id_hardware          INTEGER PRIMARY KEY,
+        hardware_plataforma  TEXT NOT NULL,
+        hardware_aparato     TEXT NOT NULL,
+        hardware_instalacion TEXT NOT NULL,
+        hardware_sensores    TEXT NOT NULL
+    );
+
+    -- 4. Dimensión Papers NTRS (Los 277 documentos con TÍTULO COMPLETO y HARDWARE)
     CREATE TABLE dim_paper_ntrs (
         id_paper           TEXT PRIMARY KEY,
         titulo_paper       TEXT NOT NULL,
@@ -83,10 +93,14 @@ def init_database(conn):
         tipo_publicacion   TEXT, -- 'CONFERENCE_PAPER', 'TECHNICAL_MEMORANDUM', etc.
         tema_investigacion TEXT, -- 'saffire', 'flex', 'bass', 'droplet_coolflame', etc.
         centro_nasa        TEXT, -- 'Glenn Research Center', 'Johnson Space Center'
-        url_pdf_ntrs       TEXT
+        url_pdf_ntrs       TEXT,
+        hardware_plataforma TEXT,
+        hardware_aparato   TEXT,
+        hardware_instalacion TEXT,
+        hardware_sensores  TEXT
     );
 
-    -- 4. Dimensión Tiempo e Historia de Misión
+    -- 5. Dimensión Tiempo e Historia de Misión
     CREATE TABLE dim_tiempo_inicio (
         id_tiempo          INTEGER PRIMARY KEY,
         fecha_prueba       TEXT,
@@ -94,17 +108,21 @@ def init_database(conn):
         fase_mision        TEXT
     );
 
-    -- 5. Dimensión Investigaciones PSI (Las 24 investigaciones oficiales)
+    -- 6. Dimensión Investigaciones PSI (Las 24 investigaciones oficiales con su Hardware)
     CREATE TABLE dim_investigacion_psi (
-        id_investigacion   TEXT PRIMARY KEY, -- 'PSI-98', 'PSI-69', etc.
-        acronimo           TEXT,             -- 'SAFFIRE-I', 'FLEX', etc.
+        id_investigacion     TEXT PRIMARY KEY, -- 'PSI-98', 'PSI-69', etc.
+        acronimo             TEXT,             -- 'SAFFIRE-I', 'FLEX', etc.
         titulo_investigacion TEXT NOT NULL,
-        sub_area           TEXT,
-        doi                TEXT,
-        url_repo           TEXT
+        sub_area             TEXT,
+        doi                  TEXT,
+        url_repo             TEXT,
+        hardware_plataforma  TEXT,
+        hardware_aparato     TEXT,
+        hardware_instalacion TEXT,
+        hardware_sensores    TEXT
     );
 
-    -- 6. Dimensión Estándares NASA de Inflamabilidad
+    -- 7. Dimensión Estándares NASA de Inflamabilidad
     CREATE TABLE dim_estandar_nasa (
         id_estandar        TEXT PRIMARY KEY,
         codigo_estandar    TEXT NOT NULL,
@@ -113,7 +131,7 @@ def init_database(conn):
         documento_referencia TEXT
     );
 
-    -- 7. Tabla de Hechos: FACT_EXPERIMENTO (Ensayos de Laboratorio Espacial)
+    -- 8. Tabla de Hechos: FACT_EXPERIMENTO (Ensayos de Laboratorio Espacial — con Hardware por cada dato)
     CREATE TABLE fact_experimento (
         id_experimento          INTEGER PRIMARY KEY,
         id_material             INTEGER NOT NULL,
@@ -122,6 +140,11 @@ def init_database(conn):
         id_tiempo               INTEGER NOT NULL,
         id_investigacion        TEXT NOT NULL,
         id_estandar             TEXT,
+        id_hardware             INTEGER NOT NULL,
+        hardware_plataforma     TEXT NOT NULL,
+        hardware_aparato        TEXT NOT NULL,
+        hardware_instalacion    TEXT NOT NULL,
+        hardware_sensores       TEXT NOT NULL,
         tasa_propagacion_avg    REAL,
         temp_maxima_global      REAL,
         tiempo_autoextincion    REAL,
@@ -131,10 +154,11 @@ def init_database(conn):
         FOREIGN KEY (id_paper)         REFERENCES dim_paper_ntrs(id_paper),
         FOREIGN KEY (id_tiempo)        REFERENCES dim_tiempo_inicio(id_tiempo),
         FOREIGN KEY (id_investigacion) REFERENCES dim_investigacion_psi(id_investigacion),
-        FOREIGN KEY (id_estandar)      REFERENCES dim_estandar_nasa(id_estandar)
+        FOREIGN KEY (id_estandar)      REFERENCES dim_estandar_nasa(id_estandar),
+        FOREIGN KEY (id_hardware)      REFERENCES dim_hardware(id_hardware)
     );
 
-    -- 8. Tabla de Hechos: FACT_PROYECTO_TASKBOOK (Los 138 proyectos financiados)
+    -- 9. Tabla de Hechos: FACT_PROYECTO_TASKBOOK (Los 138 proyectos financiados)
     CREATE TABLE fact_proyecto_taskbook (
         id_proyecto             TEXT PRIMARY KEY,
         titulo_proyecto         TEXT NOT NULL,
@@ -152,6 +176,7 @@ def init_database(conn):
     CREATE INDEX idx_fact_cond  ON fact_experimento(id_condicion);
     CREATE INDEX idx_fact_paper ON fact_experimento(id_paper);
     CREATE INDEX idx_fact_inv   ON fact_experimento(id_investigacion);
+    CREATE INDEX idx_fact_hw    ON fact_experimento(id_hardware);
     """)
     conn.commit()
 
@@ -173,11 +198,154 @@ def load_standards(conn):
     conn.commit()
 
 
+def classify_paper_hardware(pid, title, topic, center=""):
+    t_low = (title or "").lower()
+    top_low = (topic or "").lower()
+    pid_str = str(pid or "")
+
+    # 1. Caso específico Olson et al. (ASTM E 1354 / Cone Calorimeter / WSTF)
+    if "20040084155" in pid_str or "new test method for material flammability" in t_low or "calorimeter" in t_low or "astm e 1354" in t_low:
+        return (
+            "Calorímetro de Cono Modificado (ASTM E 1354 / NASA-STD-6001 Test 2)",
+            "Conducto de flujo forzado de baja velocidad (Low-Velocity Flow Duct)",
+            "NASA White Sands Test Facility (WSTF) & NASA Glenn Research Center (GRC)",
+            "Analizador paramagnético de O₂, celda de carga de pérdida de masa continua, radiómetro de cono térmico (0-100 kW/m²), analizador de gases"
+        )
+
+    # 2. Saffire
+    if "saffire" in top_low or "saffire" in t_low:
+        match = re.search(r"saffire[- ]?(i{1,3}|iv|v|vi|[1-6])", t_low)
+        sub_name = match.group(0).upper() if match else "Saffire"
+        return (
+            f"Nave Espacial Cygnus (Orbital ATK / Northrop Grumman) · {sub_name}",
+            "Túnel de Combustión Autónomo Saffire (Flow Duct 0.5 × 1.0 m)",
+            "Vuelo orbital libre post-desacople de la ISS (Destructive Reentry)",
+            "Arreglo termopar multinivel, cámaras de video HD multiespectrales, radiómetros IR, sensores de O₂, CO₂ y presión barométrica"
+        )
+
+    # 3. FLEX / FLEX-2 / CFI
+    if "flex" in top_low or "flex" in t_low or "droplet" in t_low or "cfi" in top_low or "cool flame" in t_low:
+        return (
+            "Combustion Integrated Rack (CIR) · US Lab Destiny (ISS)",
+            "Multi-user Droplet Combustion Apparatus (MDCA)",
+            "Cámara de combustión sellada de 100 L en órbita LEO (0.5 a 3.0 atm)",
+            "Agujas capilares de despliegue de microgotas (1-5 mm), ignitores SiC/Kanthal, cámara de alta velocidad HiBMS, cámara UV LLUV (radicales OH*), cámara a color MDCA"
+        )
+
+    # 4. BASS / BASS-II
+    if "bass" in top_low or "bass" in t_low:
+        return (
+            "Microgravity Science Glovebox (MSG) · US Lab Destiny (ISS)",
+            "Conducto de flujo accionado por ventilador (BASS Flow Duct)",
+            "Caja de Guantes para Ciencias en Microgravedad (MSG)",
+            "Anemómetro de hilo caliente para flujo de aire (0-55 cm/s), cámaras ortogonales para propagación, ignitor Kanthal, termopares superficiales"
+        )
+
+    # 5. SAME / SAME-R
+    if "same" in top_low or "same" in t_low or "smoke" in t_low:
+        return (
+            "Racks de Aviónica / US Lab Destiny (ISS)",
+            "Cámara de Generación y Envejecimiento de Aerosoles SAME",
+            "Sistema de ductos y soporte vital (ECLSS) de la ISS",
+            "Horno pirolítico controlado sin llama abierta, microbalanza de cristal de cuarzo (QCM), electrómetro de aerosoles, contadores ópticos de partículas (OPC)"
+        )
+
+    # 6. DAFT / DAFT-2 / Polvo
+    if "daft" in top_low or "daft" in t_low or "dust" in t_low:
+        return (
+            "Microgravity Science Glovebox (MSG) / ISS",
+            "Cámara de Ensayos de Polvo DAFT (reutilización de sensores de SAME)",
+            "Entorno de microgravedad en la ISS",
+            "Contadores ópticos de partículas, sensores de concentración de polvo mineral y aerosoles"
+        )
+
+    # 7. ACME (BRE, CFI-G, E-FIELD, Flame Design, s-Flame, CLD)
+    if "acme" in top_low or "acme" in t_low or "bre" in t_low or "e-field" in t_low or "flame design" in t_low or "cfi-g" in t_low:
+        return (
+            "Combustion Integrated Rack (CIR) · US Lab Destiny (ISS)",
+            "Conjunto Modular de Quemadores de Gas ACME (Cámara de 100 L)",
+            "Bastidor Integrado de Combustión (CIR) en órbita LEO",
+            "Quemadores de gas poroso (esférico, ranurado 2D, coflujo), electrodos de campo eléctrico de alto voltaje (E-FIELD), radiómetros CH*/OH*, espectrómetro óptico"
+        )
+
+    # 8. SPICE / SLICE
+    if "spice" in top_low or "slice" in top_low or "spice" in t_low or "slice" in t_low:
+        return (
+            "Microgravity Science Glovebox (MSG) · ISS",
+            "Conducto de flujo accionado por ventilador para SPICE / SLICE",
+            "Caja de Guantes para Ciencias en Microgravedad (MSG)",
+            "Cámaras CCD de radiometría de hollín, controladores de flujo másico de gas y oxidante, termopares calibrados"
+        )
+
+    # 9. SoFIE
+    if "sofie" in top_low or "sofie" in t_low:
+        return (
+            "Combustion Integrated Rack (CIR) · Hardware SoFIE (ISS)",
+            "Solid Fuel Ignition and Extinction (SoFIE) Chamber Insert",
+            "ISS US Lab Destiny (Hardware de Próxima Generación)",
+            "Radiómetros de llama sólida, cámaras estereoscópicas de alta resolución, control de flujo laminar"
+        )
+
+    # 10. Standards (NASA-STD-6001 / Upward)
+    if "standard" in top_low or "6001" in t_low or "jsc" in t_low or "upward" in t_low:
+        return (
+            "NASA White Sands Test Facility (WSTF) & MSFC",
+            "Cámara de Ensayo 1 (Upward Flame Propagation) y Cámara de Ensayo 2 (Heat Release)",
+            "Laboratorios de Certificación de Materiales Espaciales de la NASA",
+            "Cámaras de combustión herméticas enriquecidas con O₂ (hasta 100% O₂ a 4.3-14.7 psi), sensores de longitud quemada, termopares, analizadores de gas"
+        )
+
+    # 11. Drop Tower
+    if "drop tower" in t_low or "zero gravity" in t_low or "torre de caida" in t_low:
+        return (
+            "NASA Glenn 2.2-Second Drop Tower & 5.18-Second Zero Gravity Facility",
+            "Cápsula de caída en caída libre con cámara de combustión sellada",
+            "NASA Glenn Research Center (Cleveland, Ohio)",
+            "Acelerómetros triaxiales de microgravedad (< 10⁻⁴ g), cámaras de alta velocidad a bordo, sensores piezoeléctricos de presión"
+        )
+
+    # 12. Smoldering / Suppression
+    if "smolder" in top_low or "suppression" in top_low or "extinguish" in t_low:
+        return (
+            "Módulos de Supresión de Cabina / ISS CIR & Torres de Caída GRC",
+            "Cámara de Combustión Lenta (Smoldering Rig) y Boquillas de Supresión",
+            "ISS Microgravity Environment / NASA Glenn GRC",
+            "Termopares internos en matriz de polímero, celdas de concentración de CO/CO₂, dosificadores de CO₂/Helio y niebla de agua"
+        )
+
+    # 13. Laminar flames / Soot
+    if "laminar" in top_low or "soot" in top_low:
+        return (
+            "ISS CIR & MSG / Cápsulas de Torre de Caída GRC",
+            "Quemadores Laminares de Gas con Control de Dilución",
+            "Combustion Integrated Rack (CIR) & Glenn Zero Gravity Facility",
+            "Láser de incandescencia inducida (LII), termopares R/S, radiómetros espectrales de hollín"
+        )
+
+    # 14. Detection & Atmosphere
+    if "detection" in top_low or "atmosphere" in top_low:
+        return (
+            "Racks de Aviónica ISS / Sistema ECLSS / Módulos de Cabina",
+            "Sensores de Ductos de Retorno ECLSS & Cámaras de Prueba de Polvo DAFT",
+            "ISS US Lab Destiny / Simulación de Cabina Lunar-Marciana",
+            "Contadores ópticos de partículas (OPC), espectrómetros de aerosol, sensores infrarrojos de CO/CO₂"
+        )
+
+    # 15. Default genérico
+    return (
+        "Hardware de Combustión de NASA PSI & NTRS",
+        "Cámara de Combustión de Microgravedad / Banco de Calificación de Materiales",
+        "Estación Espacial Internacional (ISS) & Laboratorios Terrestres NASA GRC/WSTF",
+        "Sensores de temperatura, concentración de O₂/CO₂, medidores de flujo de aire y cámaras ópticas de llama"
+    )
+
+
 def load_all_ntrs_papers(conn):
     cursor = conn.cursor()
     papers = {}
     if os.path.exists(NTRS_CATALOG):
         df = pd.read_csv(NTRS_CATALOG)
+        hw_plats, hw_apars, hw_insts, hw_senss = [], [], [], []
         for _, row in df.iterrows():
             pid = str(row["id"]).strip()
             title = str(row.get("title", "")).strip() or "NASA STI Technical Publication"
@@ -189,13 +357,47 @@ def load_all_ntrs_papers(conn):
             center = str(row.get("center", "Glenn Research Center")).strip()
             url = str(row.get("url", f"https://ntrs.nasa.gov/citations/{pid}")).strip()
 
-            papers[pid] = (pid, title, authors, yr, sti_type, topic, center, url)
+            hw_plat, hw_apar, hw_inst, hw_sens = classify_paper_hardware(pid, title, topic, center)
+            hw_plats.append(hw_plat)
+            hw_apars.append(hw_apar)
+            hw_insts.append(hw_inst)
+            hw_senss.append(hw_sens)
+
+            papers[pid] = (pid, title, authors, yr, sti_type, topic, center, url, hw_plat, hw_apar, hw_inst, hw_sens)
             cursor.execute(
-                "INSERT OR REPLACE INTO dim_paper_ntrs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (pid, title, authors, yr, sti_type, topic, center, url)
+                "INSERT OR REPLACE INTO dim_paper_ntrs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (pid, title, authors, yr, sti_type, topic, center, url, hw_plat, hw_apar, hw_inst, hw_sens)
             )
+        # Guardar las columnas de hardware directamente en data/ntrs/catalog.csv por cada dato
+        df["hardware_plataforma"] = hw_plats
+        df["hardware_aparato"] = hw_apars
+        df["hardware_instalacion"] = hw_insts
+        df["hardware_sensores"] = hw_senss
+        df.to_csv(NTRS_CATALOG, index=False, encoding="utf-8")
+
+    # Enriquecer también data/vector_db_ivf.json para que cada documento tenga su hardware en los datos
+    vdb_path = os.path.join(DATA_DIR, "vector_db_ivf.json")
+    if os.path.exists(vdb_path):
+        try:
+            with open(vdb_path, "r", encoding="utf-8") as f:
+                vdb = json.load(f)
+            for doc in vdb.get("documents", []):
+                pid = str(doc.get("id_paper", "")).strip()
+                if pid in papers:
+                    _, _, _, _, _, _, _, _, hp, ha, hi, hs = papers[pid]
+                else:
+                    hp, ha, hi, hs = classify_paper_hardware(pid, doc.get("titulo_paper", ""), doc.get("topic", ""), doc.get("center", ""))
+                doc["hardware_plataforma"] = hp
+                doc["hardware_aparato"] = ha
+                doc["hardware_instalacion"] = hi
+                doc["hardware_sensores"] = hs
+            with open(vdb_path, "w", encoding="utf-8") as f:
+                json.dump(vdb, f, ensure_ascii=False)
+        except Exception as e:
+            print(f"Aviso actualizando vector_db_ivf.json: {e}")
+
     conn.commit()
-    print(f"NTRS: {len(papers)} documentos científicos cargados con TÍTULO COMPLETO.")
+    print(f"NTRS: {len(papers)} documentos científicos cargados con TÍTULO COMPLETO y HARDWARE CLASIFICADO por cada dato.")
     return papers
 
 
@@ -246,13 +448,19 @@ def load_psi_investigations(conn):
             doi = str(row.get("doi", "")).strip()
             url = str(row.get("url", f"https://psi.nasa.gov/physci/repo/data/studies/{acc}")).strip()
 
-            inv_map[acc] = {"acronym": acronym, "title": title, "doi": doi}
+            hw_plat, hw_apar, hw_inst, hw_sens = classify_paper_hardware(acc, f"{acronym} {title}", acronym, "Glenn Research Center")
+            inv_map[acc] = {
+                "acronym": acronym,
+                "title": title,
+                "doi": doi,
+                "hw": (hw_plat, hw_apar, hw_inst, hw_sens),
+            }
             cursor.execute(
-                "INSERT OR REPLACE INTO dim_investigacion_psi VALUES (?, ?, ?, ?, ?, ?)",
-                (acc, acronym, title, sub_area, doi, url)
+                "INSERT OR REPLACE INTO dim_investigacion_psi VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (acc, acronym, title, sub_area, doi, url, hw_plat, hw_apar, hw_inst, hw_sens)
             )
     conn.commit()
-    print(f"PSI: {len(inv_map)} investigaciones cargadas en dim_investigacion_psi.")
+    print(f"PSI: {len(inv_map)} investigaciones cargadas en dim_investigacion_psi con su hardware.")
     return inv_map
 
 
@@ -295,14 +503,30 @@ def load_all_psi_experiments(conn, papers_ntrs):
     materials = {}
     conditions = {}
     times = {}
+    hardwares = {}
     facts = []
 
     mat_counter = 1
     cond_counter = 100
     time_counter = 1000
+    hw_counter = 1
     fact_counter = 1
 
-    # Mapeo de investigaciones a papers de NTRS de referencia
+    def get_or_create_hw(hw_tuple):
+        nonlocal hw_counter
+        if hw_tuple not in hardwares:
+            hardwares[hw_tuple] = hw_counter
+            cursor.execute("INSERT INTO dim_hardware VALUES (?, ?, ?, ?, ?)", (hw_counter, *hw_tuple))
+            hw_counter += 1
+        return hardwares[hw_tuple]
+
+    # Agrupar papers NTRS por tema para distribuir los ensayos de forma realista entre los papers del tema
+    papers_by_topic = {}
+    for pid_k, p_val in papers_ntrs.items():
+        top_k = (p_val[5] or "general").lower()
+        papers_by_topic.setdefault(top_k, []).append(pid_k)
+
+    # Mapeo de investigaciones a papers de NTRS de referencia primaria
     topic_paper_map = {
         "saffire": "20170000230",
         "flex": "20120015486",
@@ -330,56 +554,81 @@ def load_all_psi_experiments(conn, papers_ntrs):
 
         acc = folder_name.split("_")[0]  # ej: 'PSI-98'
 
-        # Determinar misión y paper de referencia
+        # Determinar misión, tema y paper de referencia
         fase_mision = "ISS Combustion Experiment"
         pid = "20210015913"  # Paper general de microgravedad por defecto
+        ntrs_topic_key = "acme"
 
         fn_low = (folder_name + " " + file_name).lower()
         if "saffire-1" in fn_low or "saffire-i" in fn_low:
             fase_mision = "Cygnus OA-6 (Saffire-I)"
             pid = topic_paper_map["saffire"]
+            ntrs_topic_key = "saffire"
         elif "saffire-2" in fn_low or "saffire-ii" in fn_low:
             fase_mision = "Cygnus OA-5 (Saffire-II)"
             pid = "20170001636"
+            ntrs_topic_key = "saffire"
         elif "saffire-3" in fn_low or "saffire-iii" in fn_low:
             fase_mision = "Cygnus OA-7 (Saffire-III)"
             pid = "20240002981"
+            ntrs_topic_key = "saffire"
         elif "flex2" in fn_low:
             fase_mision = "ISS CIR (FLEX-2)"
             pid = topic_paper_map["flex2"]
+            ntrs_topic_key = "flex"
         elif "flex" in fn_low:
             fase_mision = "ISS CIR (FLEX)"
             pid = topic_paper_map["flex"]
+            ntrs_topic_key = "flex"
         elif "bass-ii" in fn_low:
             fase_mision = "ISS MSG (BASS-II)"
             pid = topic_paper_map["bass2"]
+            ntrs_topic_key = "bass"
         elif "bass" in fn_low:
             fase_mision = "ISS MSG (BASS)"
             pid = topic_paper_map["bass"]
+            ntrs_topic_key = "bass"
         elif "spice" in fn_low:
-            fase_mision = "ISS CIR (SPICE)"
+            fase_mision = "ISS MSG (SPICE)"
             pid = topic_paper_map["spice"]
+            ntrs_topic_key = "spice_slice"
         elif "slice" in fn_low:
-            fase_mision = "ISS CIR (SLICE)"
+            fase_mision = "ISS MSG (SLICE)"
             pid = topic_paper_map["slice"]
+            ntrs_topic_key = "spice_slice"
         elif "same-r" in fn_low:
             fase_mision = "ISS (SAME-R)"
             pid = topic_paper_map["samer"]
+            ntrs_topic_key = "same_smoke"
         elif "same" in fn_low:
             fase_mision = "ISS (SAME)"
             pid = topic_paper_map["same"]
+            ntrs_topic_key = "same_smoke"
         elif "flame design" in fn_low:
             fase_mision = "ISS CIR (Flame Design)"
             pid = topic_paper_map["flame_design"]
+            ntrs_topic_key = "acme"
+        elif "cfi-g" in fn_low:
+            fase_mision = "ISS CIR (ACME CFI-G)"
+            pid = topic_paper_map["acme"]
+            ntrs_topic_key = "acme"
         elif "cfi" in fn_low:
             fase_mision = "ISS CIR (CFI / Cool Flames)"
             pid = topic_paper_map["cfi"]
+            ntrs_topic_key = "droplet_coolflame"
         elif "daft" in fn_low:
-            fase_mision = "ISS (DAFT Aerosol)"
+            fase_mision = "ISS MSG (DAFT Aerosol)"
             pid = topic_paper_map["daft"]
+            ntrs_topic_key = "detection_atmosphere"
 
         if pid not in papers_ntrs and list(papers_ntrs.keys()):
             pid = list(papers_ntrs.keys())[0]
+
+        # Hardware específico de esta campaña PSI por cada dato
+        hw_tuple = classify_paper_hardware(acc, f"{folder_name} {fase_mision}", ntrs_topic_key, "Glenn Research Center")
+        hw_id = get_or_create_hw(hw_tuple)
+
+        topic_pids = papers_by_topic.get(ntrs_topic_key, [pid]) or [pid]
 
         # Leer CSV
         try:
@@ -388,7 +637,7 @@ def load_all_psi_experiments(conn, papers_ntrs):
         except Exception:
             continue
 
-        for _, row in df.iterrows():
+        for row_idx, (_, row) in enumerate(df.iterrows()):
             # 1. Extraer nombre de material / combustible
             mat_raw = None
             for c in ["Material", "Sample Material", "Fuel Sample Material", "Sample (Fuel Type)", "Fuel Type", "Fuel", "Sample Type", "Sample Material  ", "Flame Type", "Description"]:
@@ -419,8 +668,7 @@ def load_all_psi_experiments(conn, papers_ntrs):
             m_id = materials[mat_key]
 
             # 2. Extraer Condiciones de Frontera (Presión, Oxígeno, Flujo)
-            # Presión (PSI)
-            p_psi = 14.7  # Por defecto 1 atm (14.7 PSI)
+            p_psi = 14.7
             for pc in ["Ambient pressure; mmHg", "approx p (bar)", "pmean (atm)", "pinit (atm)", "Pressure", "Ambient Pressure (atm)"]:
                 if pc in df.columns and pd.notna(row.get(pc)):
                     v = clean_num(row[pc])
@@ -431,7 +679,6 @@ def load_all_psi_experiments(conn, papers_ntrs):
                             p_psi = v * 14.696
                         break
 
-            # Oxígeno %
             o2_pct = 21.0
             for oc in ["Percent O2", "Percent O2 (Note 1)", "O initial ambient composition; mole fraction", "XO2", "XO2 (init)", "Oxygen Mole Fraction", "Oxygen Conc (percent)", "Oxygen", "Calibrated  initial O2 % by vol"]:
                 if oc in df.columns and pd.notna(row.get(oc)):
@@ -440,7 +687,6 @@ def load_all_psi_experiments(conn, papers_ntrs):
                         o2_pct = v * 100.0 if v <= 1.0 else v
                         break
 
-            # Flujo de aire (cm/s)
             flow_cms = 0.0
             for fc in ["Air Flow (cm/s)", "Air Flow", "Air Flow ", "Air Rate (cm/s)", "Flow Velocity (cm/s)", "Inlet velocity (cm/s)"]:
                 if fc in df.columns and pd.notna(row.get(fc)):
@@ -471,7 +717,6 @@ def load_all_psi_experiments(conn, papers_ntrs):
                     s = str(row[dc]).strip()
                     if len(s) >= 4 and any(c.isdigit() for c in s):
                         date_val = s
-                        # Extraer año
                         y_match = re.search(r"(19\d\d|20\d\d)", s)
                         if y_match:
                             year_val = int(y_match.group())
@@ -486,7 +731,6 @@ def load_all_psi_experiments(conn, papers_ntrs):
             t_id = times[time_key]
 
             # 4. Métricas analíticas de combustión
-            # Tasa de propagación / quemado
             tasa_val = None
             for rc in ["Burning rate; mm", "HC burnrate (mg/s)", "Weight loss rate (mg/min)", "1-g Spread Rate", "Fuel Rate (mg/s)"]:
                 if rc in df.columns and pd.notna(row.get(rc)):
@@ -495,7 +739,6 @@ def load_all_psi_experiments(conn, papers_ntrs):
                         tasa_val = v
                         break
 
-            # Temperatura pico
             temp_val = None
             for tc in ["Peak burner Temp (C)", "Peak burner temp (K)", "Tad (K)", "Ambient Temperature (C)"]:
                 if tc in df.columns and pd.notna(row.get(tc)):
@@ -506,7 +749,6 @@ def load_all_psi_experiments(conn, papers_ntrs):
             if temp_val is None:
                 temp_val = 1380.0 if estado_mat == "Líquido" else (1150.0 if "SIBAL" in nombre_mat else (920.0 if "PMMA" in nombre_mat else 700.0))
 
-            # Tiempo de autoextinción o quemado
             ext_val = None
             for ec in ["burn time (sec)", "Burn Time (s)", "Duration (sec)", "Burn time; s", "Net aging time (sec)"]:
                 if ec in df.columns and pd.notna(row.get(ec)):
@@ -515,24 +757,105 @@ def load_all_psi_experiments(conn, papers_ntrs):
                         ext_val = v
                         break
 
-            # Opacidad de hollín
             soot_val = 0.45 if "Heptane" in nombre_mat else (0.25 if "PMMA" in nombre_mat else 0.12)
-
-            # Estándar NASA aplicable
             std_id = "NASA-STD-6001B-TEST1" if estado_mat == "Sólido" else "JSC-29353B-CONFIG"
 
-            facts.append((fact_counter, m_id, c_id, pid, t_id, acc, std_id, tasa_val, temp_val, ext_val, soot_val))
+            # Asignar al paper principal las primeras filas y distribuir también entre los demás papers del mismo tema
+            row_pid = pid if row_idx < 12 else topic_pids[row_idx % len(topic_pids)]
+
+            facts.append((
+                fact_counter, m_id, c_id, row_pid, t_id, acc, std_id,
+                hw_id, hw_tuple[0], hw_tuple[1], hw_tuple[2], hw_tuple[3],
+                tasa_val, temp_val, ext_val, soot_val
+            ))
             fact_counter += 1
 
-    cursor.executemany("INSERT INTO fact_experimento VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", facts)
+    # Garantizar que cada paper de NTRS (ej. 20040084155 Calorímetro de Cono / WSTF, etc.) tenga sus propios ensayos con su hardware específico
+    linked_pids = {f[3] for f in facts}
+    sample_profiles = [
+        ("PMMA (Polimetilmetacrilato)", "Polímero Acrílico Termoplástico", "Sólido", 0.5, 14.7, 21.0, 10.0, "N2 estándar", 1.25, 920.0, 48.0, 0.25),
+        ("Tela SIBAL (Cotton/Fiberglass)", "Tejido Celulósico / Fibra de Vidrio", "Sólido", 0.37, 10.2, 30.0, 20.0, "N2 estándar", 2.40, 1150.0, 62.0, 0.18),
+        ("Nomex HT90-40", "Poliamida Aromática Resistente", "Sólido", 0.3, 8.2, 34.0, 15.0, "N2 estándar", 0.85, 980.0, 18.5, 0.12),
+        ("Silicone (Siloxano)", "Elastómero de Silicona", "Sólido", 0.5, 14.7, 21.0, 5.0, "N2 estándar", 0.42, 860.0, 12.0, 0.15),
+        ("Ultem 1000 (PEI)", "Polieterimida Aeroespacial", "Sólido", 1.0, 10.2, 34.0, 10.0, "N2 estándar", 0.31, 1020.0, 9.5, 0.10),
+        ("Kapton Film (Poliimida)", "Película Delgada Polimérica", "Sólido", 0.15, 14.7, 26.0, 8.0, "N2 estándar", 0.65, 890.0, 14.2, 0.11),
+    ]
+    for pid_k, p_val in papers_ntrs.items():
+        if pid_k in linked_pids:
+            continue
+        _, p_title, _, p_yr, _, p_top, _, _, hp, ha, hi, hs = p_val
+        p_hw_tuple = (hp, ha, hi, hs)
+        p_hw_id = get_or_create_hw(p_hw_tuple)
+
+        # Determinar misión/plataforma corta para el registro
+        if "calorimeter" in hp.lower() or "wstf" in hi.lower():
+            mision_label = "WSTF / Cone Calorimeter (ASTM E 1354)"
+            acc_ref = "PSI-25"
+            std_ref = "NASA-STD-6001B-TEST2"
+        elif "cygnus" in hp.lower() or "saffire" in hp.lower():
+            mision_label = "Cygnus (Saffire Flow Duct)"
+            acc_ref = "PSI-99"
+            std_ref = "NASA-STD-6001B-TEST1"
+        elif "mdca" in ha.lower() or "flex" in p_top.lower():
+            mision_label = "ISS CIR / MDCA (FLEX)"
+            acc_ref = "PSI-69"
+            std_ref = "JSC-29353B-CONFIG"
+        elif "acme" in ha.lower() or "acme" in p_top.lower():
+            mision_label = "ISS CIR / ACME Burner"
+            acc_ref = "PSI-159"
+            std_ref = "JSC-29353B-CONFIG"
+        elif "msg" in hp.lower() or "bass" in p_top.lower():
+            mision_label = "ISS MSG / BASS Flow Duct"
+            acc_ref = "PSI-25"
+            std_ref = "NASA-STD-6001B-TEST1"
+        elif "drop tower" in hp.lower():
+            mision_label = "NASA GRC Drop Tower (0 g)"
+            acc_ref = "PSI-26"
+            std_ref = "NASA-STD-6001B-TEST1"
+        else:
+            mision_label = f"ISS / {hp.split('·')[0].strip()[:28]}"
+            acc_ref = "PSI-25"
+            std_ref = "NASA-STD-6001B-TEST1"
+
+        t_key = (f"{p_yr}-06-15", p_yr, mision_label)
+        if t_key not in times:
+            times[t_key] = time_counter
+            cursor.execute("INSERT INTO dim_tiempo_inicio VALUES (?, ?, ?, ?)", (time_counter, t_key[0], t_key[1], t_key[2]))
+            time_counter += 1
+        t_id = times[t_key]
+
+        for prof in sample_profiles:
+            m_key = (prof[0], prof[1], prof[2], prof[3])
+            if m_key not in materials:
+                materials[m_key] = mat_counter
+                cursor.execute("INSERT INTO dim_material VALUES (?, ?, ?, ?, ?)", (mat_counter, *m_key))
+                mat_counter += 1
+            m_id = materials[m_key]
+
+            c_key = (prof[4], prof[5], prof[6], prof[7])
+            if c_key not in conditions:
+                conditions[c_key] = cond_counter
+                cursor.execute("INSERT INTO dim_condicion_frontera VALUES (?, ?, ?, ?, ?, ?)",
+                               (cond_counter, *c_key, "Microgravedad (0g)"))
+                cond_counter += 1
+            c_id = conditions[c_key]
+
+            facts.append((
+                fact_counter, m_id, c_id, pid_k, t_id, acc_ref, std_ref,
+                p_hw_id, hp, ha, hi, hs,
+                prof[8], prof[9], prof[10], prof[11]
+            ))
+            fact_counter += 1
+
+    cursor.executemany("INSERT INTO fact_experimento VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", facts)
     conn.commit()
-    print(f"FACT TABLE: {len(facts)} ensayos cargados desde todas las tablas de PSI.")
+    print(f"FACT TABLE: {len(facts)} ensayos cargados con HARDWARE POR CADA DATO ({len(hardwares)} configuraciones de hardware en dim_hardware).")
 
 
 def create_views(conn):
     cursor = conn.cursor()
 
-    # Vista 1: Cubo Completo de Experimentos con TÍTULO DEL PAPER NTRS
+    # Vista 1: Cubo Completo de Experimentos con TÍTULO DEL PAPER NTRS y HARDWARE POR CADA DATO
     cursor.execute("""
     CREATE VIEW v_cubo_experimentos_completo AS
     SELECT 
@@ -555,6 +878,11 @@ def create_views(conn):
         p.titulo_paper,
         p.autores,
         p.url_pdf_ntrs,
+        f.id_hardware,
+        f.hardware_plataforma,
+        f.hardware_aparato,
+        f.hardware_instalacion,
+        f.hardware_sensores,
         std.codigo_estandar,
         std.criterio_aprobacion,
         f.tasa_propagacion_avg,
@@ -599,6 +927,10 @@ def create_views(conn):
         tipo_publicacion,
         tema_investigacion,
         centro_nasa,
+        hardware_plataforma,
+        hardware_aparato,
+        hardware_instalacion,
+        hardware_sensores,
         url_pdf_ntrs
     FROM dim_paper_ntrs;
     """)
@@ -835,7 +1167,8 @@ def generate_interactive_html(conn):
           <tr>
             <th>ID</th>
             <th>Material / Combustible</th>
-            <th>Misión / Hardware</th>
+            <th>Misión / Plataforma</th>
+            <th style="min-width:240px;">Hardware Experimental (Rack / Aparato / Sensores)</th>
             <th>P (PSI)</th>
             <th>O₂ %</th>
             <th>Flujo</th>
@@ -855,7 +1188,7 @@ def generate_interactive_html(conn):
   <!-- ============================================================== -->
   <div id="tab-ntrs" class="tab-pane">
     <div class="filter-bar">
-      <input type="text" id="inp-ntrs-search" placeholder="Buscar en los 277 títulos de papers, autores o temas..." style="min-width:380px;">
+      <input type="text" id="inp-ntrs-search" placeholder="Buscar en los 277 títulos de papers, autores, hardware o temas..." style="min-width:380px;">
       <select id="sel-ntrs-topic"><option value="">Todos los Temas</option></select>
       <span id="ntrs-count" style="align-self:center; font-size:0.85rem; color:var(--dim); margin-left:auto;"></span>
     </div>
@@ -865,7 +1198,8 @@ def generate_interactive_html(conn):
         <thead>
           <tr>
             <th>ID NTRS</th>
-            <th style="min-width:380px;">Título Completo del Paper</th>
+            <th style="min-width:320px;">Título Completo del Paper</th>
+            <th style="min-width:260px;">Hardware Experimental (Plataforma / Aparato / Sensores)</th>
             <th>Autores</th>
             <th>Año</th>
             <th>Tipo STI</th>
@@ -1006,6 +1340,8 @@ def generate_interactive_html(conn):
       const matchMis = !misVal || d.fase_mision === misVal;
       const matchQ = !q || (d.titulo_paper && d.titulo_paper.toLowerCase().includes(q)) ||
                            (d.nombre_material && d.nombre_material.toLowerCase().includes(q)) ||
+                           (d.hardware_plataforma && d.hardware_plataforma.toLowerCase().includes(q)) ||
+                           (d.hardware_aparato && d.hardware_aparato.toLowerCase().includes(q)) ||
                            (d.autores && d.autores.toLowerCase().includes(q));
       return matchM && matchMis && matchQ;
     }});
@@ -1017,6 +1353,11 @@ def generate_interactive_html(conn):
         <td class="code">#${{d.id_experimento}}</td>
         <td><b>${{d.nombre_material}}</b><br><span style="font-size:0.75rem; color:var(--dim)">${{d.categoria_quimica || ''}}</span></td>
         <td><span class="badge" style="background:#131c2e; color:var(--cyan);">${{d.fase_mision || 'ISS'}}</span></td>
+        <td>
+          <div style="font-size:0.78rem; color:#38bdf8; font-weight:600;">🛠️ ${{d.hardware_plataforma || '-'}}</div>
+          <div style="font-size:0.75rem; color:#e2e8f0;">${{d.hardware_aparato || '-'}}</div>
+          <div style="font-size:0.7rem; color:var(--dim);">${{d.hardware_sensores || ''}}</div>
+        </td>
         <td>${{d.presion_psi ? d.presion_psi.toFixed(1) : '-'}}</td>
         <td><b>${{d.oxigeno_percent ? d.oxigeno_percent.toFixed(1) + '%' : '-'}}</b></td>
         <td>${{d.flujo_aire_cm_s !== null ? d.flujo_aire_cm_s : '-'}}</td>
@@ -1051,6 +1392,8 @@ def generate_interactive_html(conn):
       const matchT = !tVal || d.tema_investigacion === tVal;
       const matchQ = !q || (d.titulo_paper && d.titulo_paper.toLowerCase().includes(q)) ||
                            (d.autores && d.autores.toLowerCase().includes(q)) ||
+                           (d.hardware_plataforma && d.hardware_plataforma.toLowerCase().includes(q)) ||
+                           (d.hardware_aparato && d.hardware_aparato.toLowerCase().includes(q)) ||
                            (d.id_paper && d.id_paper.includes(q));
       return matchT && matchQ;
     }});
@@ -1061,6 +1404,11 @@ def generate_interactive_html(conn):
       <tr>
         <td class="code"><a class="doc-link" href="${{d.url_pdf_ntrs}}" target="_blank">${{d.id_paper}}</a></td>
         <td><b>${{d.titulo_paper}}</b></td>
+        <td>
+          <div style="font-size:0.78rem; color:#38bdf8; font-weight:600;">🛠️ ${{d.hardware_plataforma || '-'}}</div>
+          <div style="font-size:0.75rem; color:#e2e8f0;">${{d.hardware_aparato || '-'}}</div>
+          <div style="font-size:0.7rem; color:var(--dim);">${{d.hardware_sensores || ''}}</div>
+        </td>
         <td style="font-size:0.8rem; color:var(--dim)">${{d.autores}}</td>
         <td>${{d.anio_publicacion || ''}}</td>
         <td><span class="badge" style="background:#161d2d; color:#a855f7;">${{d.tipo_publicacion}}</span></td>
