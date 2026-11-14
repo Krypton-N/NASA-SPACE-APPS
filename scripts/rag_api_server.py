@@ -1,27 +1,23 @@
-"""Servidor API REST para el Asistente RAG Multi-FM con IVF y Cubo OLAP.
+"""Servidor API REST para el Asistente RAG Conversacional, Deep Research y Notebook con Amazon Bedrock.
 
 Ejecuta un servidor FastAPI con soporte CORS para comunicarse con el frontend
 de la aplicación web ('Flame in Freefall') de NASA Space Apps 2026.
 
-Integración Nativa con Amazon Bedrock:
-- Expone catálogo de más de 30+ Foundation Models (Claude, Nova, Llama 4, DeepSeek, Gemma, Mistral, Qwen, Nemotron, etc.)
-- Permite selección en tiempo real del FM que sintetiza la respuesta
-- Soporte para parámetros de inferencia (temperatura, maxTokens, topP)
-- Cruce automático entre literatura NTRS, embeddings Titan y telemetría del Cubo OLAP
-
-Endpoints:
-- POST /api/rag/query           -> Búsqueda IVF + Cruce OLAP + Invocación del FM seleccionado
-- GET  /api/rag/models          -> Catálogo completo de Foundation Models de Bedrock
-- GET  /api/rag/status          -> Estado del sistema, modelos disponibles y base OLAP
-- GET  /api/rag/sample_prompts  -> Preguntas recomendadas para la demo
+Capacidades integradas:
+- Catálogo de 40 Foundation Models en AWS Bedrock (Claude, Nova, Llama 4, DeepSeek, Gemma, Mistral, Qwen, Nemotron, etc.)
+- Memoria conversacional multi-turno (seguimiento de preguntas estilo Gemini / Claude)
+- Modo Deep Research (Investigación profunda multi-documento con trazabilidad de pasos)
+- Notebook Studio (Generación de guías de estudio, matrices 1g vs 0g, brechas e hipótesis sobre fuentes acumuladas)
+- Persistencia de sesiones de conversación e investigaciones
 
 Uso:
     python scripts/rag_api_server.py
 """
+import json
 import os
 import sys
 import uvicorn
-from typing import Optional
+from typing import Optional, List, Dict, Any
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -38,13 +34,14 @@ from scripts.bedrock_models import (
     get_model,
 )
 
+CONVERSATIONS_FILE = os.path.join(BASE_DIR, "data", "conversations_store.json")
+
 app = FastAPI(
-    title="Flame in Freefall — Amazon Bedrock RAG API",
-    description="API de síntesis científica en microgravedad con Foundation Models de Bedrock, IVF y Cubo OLAP",
-    version="2.0.0",
+    title="Flame in Freefall — Amazon Bedrock Conversational RAG & Notebook API",
+    description="API de síntesis científica conversacional, Deep Research y Notebook con Foundation Models de Bedrock, IVF y Cubo OLAP",
+    version="3.0.0",
 )
 
-# Permitir CORS para Vite (localhost:5173) y cualquier origen local
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -68,9 +65,20 @@ class QueryRequest(BaseModel):
     model_id: Optional[str] = Field(None, description="ID o perfil del Foundation Model de Bedrock a utilizar")
     n_probe: int = Field(3, description="Número de clusters Voronoi a explorar en el índice IVF")
     top_k: int = Field(3, description="Número de documentos principales a recuperar")
-    temperature: Optional[float] = Field(None, ge=0.0, le=1.0, description="Temperatura de muestreo (creatividad/rigor)")
+    temperature: Optional[float] = Field(None, ge=0.0, le=1.0, description="Temperatura de muestreo")
     max_tokens: Optional[int] = Field(None, ge=100, le=4096, description="Límite máximo de tokens generados")
     top_p: Optional[float] = Field(None, ge=0.0, le=1.0, description="Top-P nucleus sampling")
+    history: Optional[List[Dict[str, Any]]] = Field(default=None, description="Historial de mensajes previos de la conversación")
+    mode: Optional[str] = Field("standard", description="Modo de ejecución: 'standard' o 'deep_research'")
+    pinned_paper_ids: Optional[List[str]] = Field(default=None, description="IDs de documentos NTRS fijados en el Notebook")
+
+
+class NotebookActionRequest(BaseModel):
+    action_type: str = Field("study_guide", description="Tipo de síntesis: study_guide, comparison_matrix, research_gaps, faq_briefing")
+    sources: Optional[List[Dict[str, Any]]] = Field(default=None, description="Fuentes activas en el cuaderno de investigación")
+    history: Optional[List[Dict[str, Any]]] = Field(default=None, description="Historial reciente de la conversación")
+    custom_prompt: Optional[str] = Field(default=None, description="Instrucción personalizada sobre las fuentes del cuaderno")
+    model_id: Optional[str] = Field(default=None, description="ID del Foundation Model de Bedrock a utilizar")
 
 
 @app.get("/api/rag/status")
@@ -92,6 +100,7 @@ def get_status():
         "n_clusters": service.ivf_index.metadata.get("n_clusters", 0) if has_ivf else 0,
         "foreign_key": "titulo_paper",
         "olap_database": "data/olap_experimentos.db",
+        "features": ["multi_turn_memory", "deep_research", "gemini_notebook_studio"],
     }
 
 
@@ -145,7 +154,7 @@ def get_sample_prompts():
 
 @app.post("/api/rag/query")
 def run_rag_query(req: QueryRequest):
-    """Ejecuta consulta RAG integral: IVF (Titan) + Cubo OLAP + FM de Amazon Bedrock."""
+    """Ejecuta consulta RAG conversacional o Deep Research: IVF (Titan) + Cubo OLAP + FM de Amazon Bedrock."""
     if not req.question or not req.question.strip():
         raise HTTPException(status_code=400, detail="La pregunta no puede estar vacía.")
 
@@ -159,14 +168,34 @@ def run_rag_query(req: QueryRequest):
             temperature=req.temperature,
             max_tokens=req.max_tokens,
             top_p=req.top_p,
+            history=req.history,
+            mode=req.mode or "standard",
+            pinned_paper_ids=req.pinned_paper_ids,
         )
         return response
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error procesando RAG en Bedrock: {str(e)}")
 
 
+@app.post("/api/rag/notebook")
+def run_notebook_studio(req: NotebookActionRequest):
+    """Genera una guía de estudio, matriz comparativa o análisis profundo sobre las fuentes del Notebook."""
+    service = get_service()
+    try:
+        result = service.generate_notebook_artifact(
+            action_type=req.action_type,
+            sources=req.sources or [],
+            history=req.history or [],
+            custom_prompt=req.custom_prompt,
+            model_id=req.model_id,
+        )
+        return result
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error generando artefacto del Notebook: {str(e)}")
+
+
 def main():
-    print("Iniciando Servidor RAG FastAPI con Bedrock Foundation Models en http://127.0.0.1:5005 ...")
+    print("Iniciando Servidor RAG Conversacional & Notebook con Bedrock en http://127.0.0.1:5005 ...")
     uvicorn.run("scripts.rag_api_server:app", host="127.0.0.1", port=5005, reload=False)
 
 
